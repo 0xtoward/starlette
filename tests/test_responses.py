@@ -727,6 +727,115 @@ def test_delete_cookie_partitioned(partitioned: bool) -> None:
     assert cookie["secure"] is True
 
 
+def test_set_cookie_fast_path_avoids_simple_cookie(monkeypatch: pytest.MonkeyPatch) -> None:
+    import http.cookies
+
+    mocked_now = dt.datetime(2037, 1, 22, 12, 0, 0, tzinfo=dt.UTC)
+    monkeypatch.setattr(time, "time", lambda: mocked_now.timestamp())
+
+    simple_cookie_calls = 0
+    original_simple_cookie = http.cookies.SimpleCookie
+
+    def counting_simple_cookie(*args: Any, **kwargs: Any) -> http.cookies.SimpleCookie:
+        nonlocal simple_cookie_calls
+        simple_cookie_calls += 1
+        return original_simple_cookie(*args, **kwargs)
+
+    monkeypatch.setattr(http.cookies, "SimpleCookie", counting_simple_cookie)
+
+    response = Response()
+    response.set_cookie("theme", "dark")
+    response.set_cookie(
+        "session_id",
+        "tok_123.abc-456",
+        max_age=3600,
+        expires=dt.datetime(2037, 1, 22, 12, 0, 10, tzinfo=dt.UTC),
+        path="/app",
+        domain="example.com",
+        secure=True,
+        httponly=True,
+        samesite="strict",
+    )
+    response.set_cookie("str_exp", "val", expires="Thu, 22 Jan 2037 12:00:10 GMT")
+    response.set_cookie("empty_attrs", "val", expires="", path="", domain="", samesite=None)
+    response.set_cookie("mixed_samesite", "val", samesite="LAX")  # type: ignore[arg-type]
+    response.delete_cookie("session_id", path="/", httponly=True, secure=True)
+
+    assert simple_cookie_calls == 0, f"expected 0 SimpleCookie instantiations on fast path, saw {simple_cookie_calls}"
+    headers = response.headers.getlist("set-cookie")
+    assert headers == [
+        "theme=dark; Path=/; SameSite=lax",
+        "session_id=tok_123.abc-456; Domain=example.com; expires=Thu, 22 Jan 2037 12:00:10 GMT; "
+        "HttpOnly; Max-Age=3600; Path=/app; SameSite=strict; Secure",
+        "str_exp=val; expires=Thu, 22 Jan 2037 12:00:10 GMT; Path=/; SameSite=lax",
+        "empty_attrs=val",
+        "mixed_samesite=val; Path=/; SameSite=LAX",
+        'session_id=""; expires=Thu, 22 Jan 2037 12:00:00 GMT; HttpOnly; Max-Age=0; Path=/; SameSite=lax; Secure',
+    ]
+
+    response.set_cookie("quoted", "hello world")
+    assert simple_cookie_calls == 1
+    assert response.headers.getlist("set-cookie")[-1] == 'quoted="hello world"; Path=/; SameSite=lax'
+
+    with pytest.raises(AssertionError, match="samesite must be either 'strict', 'lax' or 'none'"):
+        response.set_cookie("bad_ss_crlf", "val", samesite="lax\r\nX-Evil: 1")  # type: ignore[arg-type]
+    assert simple_cookie_calls == 2
+
+    with pytest.raises(AssertionError, match="samesite must be either 'strict', 'lax' or 'none'"):
+        response.set_cookie("bad_ss_empty", "val", samesite="")  # type: ignore[arg-type]
+    assert simple_cookie_calls == 3
+
+
+def test_set_cookie_fallback_handles_quoted_values_and_validation() -> None:
+    import http.cookies
+
+    response = Response()
+    partitioned = sys.version_info >= (3, 14)
+    response.set_cookie(
+        "quoted",
+        "hello world",
+        max_age=10,
+        expires=dt.datetime(2037, 1, 22, 12, 0, 10, tzinfo=dt.UTC),
+        path="/",
+        domain="localhost",
+        secure=True,
+        httponly=True,
+        samesite="none",
+        partitioned=partitioned,
+    )
+    response.set_cookie(
+        "b64",
+        "abc==",
+        expires="Thu, 22 Jan 2037 12:00:10 GMT",
+        path=None,
+        samesite=None,
+    )
+    response.set_cookie("str_max_age", "v", max_age="60")  # type: ignore[arg-type]
+
+    partitioned_text = "Partitioned; " if partitioned else ""
+    assert response.headers.getlist("set-cookie") == [
+        'quoted="hello world"; Domain=localhost; expires=Thu, 22 Jan 2037 12:00:10 GMT; '
+        f"HttpOnly; Max-Age=10; {partitioned_text}Path=/; SameSite=none; Secure",
+        'b64="abc=="; expires=Thu, 22 Jan 2037 12:00:10 GMT',
+        "str_max_age=v; Max-Age=60; Path=/; SameSite=lax",
+    ]
+
+    with pytest.raises(http.cookies.CookieError):
+        response.set_cookie("bad key", "value")
+    with pytest.raises(http.cookies.CookieError):
+        response.set_cookie("path", "value")
+    with pytest.raises(http.cookies.CookieError):
+        response.set_cookie("k", "v", domain="bad\r\n.example.com")
+    with pytest.raises(http.cookies.CookieError):
+        response.set_cookie("k", "v", path="/bad\r\npath")
+    with pytest.raises(http.cookies.CookieError):
+        response.set_cookie("k", "v", expires="bad\r\nexp")
+    with pytest.raises(ValueError, match="usegmt option requires a UTC datetime"):
+        response.set_cookie("k", "v", expires=dt.datetime(2037, 1, 22, 12, 0, 10))
+    response.set_cookie("bool_exp", "v", expires=False)
+    assert response.headers.getlist("set-cookie")[-1].startswith("bool_exp=v; expires=")
+
+
 def test_populate_headers(test_client_factory: TestClientFactory) -> None:
     app = Response(content="hi", headers={}, media_type="text/html")
     client = test_client_factory(app)

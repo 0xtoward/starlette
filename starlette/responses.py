@@ -4,11 +4,13 @@ import hashlib
 import http.cookies
 import json
 import os
+import re
 import stat
 import sys
+import time
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
-from datetime import datetime
+from datetime import UTC, datetime
 from email.utils import format_datetime, formatdate
 from functools import partial
 from mimetypes import guess_type
@@ -25,6 +27,112 @@ from starlette.concurrency import iterate_in_threadpool
 from starlette.datastructures import URL, Headers, MutableHeaders
 from starlette.requests import ClientDisconnect
 from starlette.types import Message, Receive, Scope, Send
+
+_COOKIE_LEGAL_RE = re.compile(r"[A-Za-z0-9!#$%&'*+\-.^_`|~:]+")
+_COOKIE_LEGAL_FULLMATCH = _COOKIE_LEGAL_RE.fullmatch
+_COOKIE_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+_COOKIE_CONTROL_SEARCH = _COOKIE_CONTROL_RE.search
+_COOKIE_RESERVED_KEYS = frozenset(
+    {
+        "comment",
+        "domain",
+        "expires",
+        "httponly",
+        "max-age",
+        "partitioned",
+        "path",
+        "samesite",
+        "secure",
+        "version",
+    }
+)
+_COOKIE_WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+_COOKIE_MONTHS = ("", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+
+def _format_cookie(
+    key: str,
+    value: str,
+    max_age: int | None,
+    expires: datetime | str | int | None,
+    path: str | None,
+    domain: str | None,
+    secure: bool,
+    httponly: bool,
+    samesite: Literal["lax", "strict", "none"] | None,
+    partitioned: bool,
+) -> str | None:
+    if (
+        type(key) is not str
+        or key.lower() in _COOKIE_RESERVED_KEYS
+        or _COOKIE_LEGAL_FULLMATCH(key) is None
+        or type(value) is not str
+    ):
+        return None
+    if value == "":
+        coded_value = '""'
+    elif _COOKIE_LEGAL_FULLMATCH(value) is not None:
+        coded_value = value
+    else:
+        return None
+
+    if (
+        (max_age is not None and type(max_age) is not int)
+        or (domain is not None and (type(domain) is not str or _COOKIE_CONTROL_SEARCH(domain) is not None))
+        or (path is not None and (type(path) is not str or (path != "/" and _COOKIE_CONTROL_SEARCH(path) is not None)))
+        or (
+            samesite is not None
+            and (
+                type(samesite) is not str
+                or (samesite not in ("lax", "strict", "none") and samesite.lower() not in ("strict", "lax", "none"))
+            )
+        )
+        or (partitioned and sys.version_info < (3, 14))
+    ):
+        return None
+
+    expires_str: str | None = None
+    if expires is not None:
+        if type(expires) is datetime:
+            if expires.tzinfo is not UTC and expires.tzinfo != UTC:
+                return None
+            expires_str = (
+                f"{_COOKIE_WEEKDAYS[expires.weekday()]}, "
+                f"{expires.day:02d} {_COOKIE_MONTHS[expires.month]} {expires.year:04d} "
+                f"{expires.hour:02d}:{expires.minute:02d}:{expires.second:02d} GMT"
+            )
+        elif type(expires) is str:
+            if _COOKIE_CONTROL_SEARCH(expires) is not None:
+                return None
+            if expires:
+                expires_str = expires
+        elif type(expires) is not int:
+            return None
+
+    parts = [f"{key}={coded_value}"]
+    if domain:
+        parts.append(f"Domain={domain}")
+    if expires_str is not None:
+        parts.append(f"expires={expires_str}")
+    elif type(expires) is int:
+        year, month, day, hh, mm, ss, wd, _, _ = time.gmtime(time.time() + expires)
+        parts.append(
+            f"expires={_COOKIE_WEEKDAYS[wd]}, {day:02d} {_COOKIE_MONTHS[month]} {year:4d} "
+            f"{hh:02d}:{mm:02d}:{ss:02d} GMT"
+        )
+    if httponly:
+        parts.append("HttpOnly")
+    if max_age is not None:
+        parts.append(f"Max-Age={max_age:d}")
+    if partitioned:
+        parts.append("Partitioned")  # pragma: no cover
+    if path:
+        parts.append(f"Path={path}")
+    if samesite is not None:
+        parts.append(f"SameSite={samesite}")
+    if secure:
+        parts.append("Secure")
+    return "; ".join(parts).strip()
 
 
 class Response:
@@ -102,36 +210,51 @@ class Response:
         samesite: Literal["lax", "strict", "none"] | None = "lax",
         partitioned: bool = False,
     ) -> None:
-        cookie: http.cookies.BaseCookie[str] = http.cookies.SimpleCookie()
-        cookie[key] = value
-        if max_age is not None:
-            cookie[key]["max-age"] = max_age
-        if expires is not None:
-            if isinstance(expires, datetime):
-                cookie[key]["expires"] = format_datetime(expires, usegmt=True)
-            else:
-                cookie[key]["expires"] = expires
-        if path is not None:
-            cookie[key]["path"] = path
-        if domain is not None:
-            cookie[key]["domain"] = domain
-        if secure:
-            cookie[key]["secure"] = True
-        if httponly:
-            cookie[key]["httponly"] = True
-        if samesite is not None:
-            assert samesite.lower() in [
-                "strict",
-                "lax",
-                "none",
-            ], "samesite must be either 'strict', 'lax' or 'none'"
-            cookie[key]["samesite"] = samesite
-        if partitioned:
-            if sys.version_info < (3, 14):
-                raise ValueError("Partitioned cookies are only supported in Python 3.14 and above.")  # pragma: no cover
-            cookie[key]["partitioned"] = True  # pragma: no cover
+        cookie_val = _format_cookie(
+            key=key,
+            value=value,
+            max_age=max_age,
+            expires=expires,
+            path=path,
+            domain=domain,
+            secure=secure,
+            httponly=httponly,
+            samesite=samesite,
+            partitioned=partitioned,
+        )
+        if cookie_val is None:
+            cookie: http.cookies.BaseCookie[str] = http.cookies.SimpleCookie()
+            cookie[key] = value
+            if max_age is not None:
+                cookie[key]["max-age"] = max_age
+            if expires is not None:
+                if isinstance(expires, datetime):
+                    cookie[key]["expires"] = format_datetime(expires, usegmt=True)
+                else:
+                    cookie[key]["expires"] = expires
+            if path is not None:
+                cookie[key]["path"] = path
+            if domain is not None:
+                cookie[key]["domain"] = domain
+            if secure:
+                cookie[key]["secure"] = True
+            if httponly:
+                cookie[key]["httponly"] = True
+            if samesite is not None:
+                assert samesite.lower() in [
+                    "strict",
+                    "lax",
+                    "none",
+                ], "samesite must be either 'strict', 'lax' or 'none'"
+                cookie[key]["samesite"] = samesite
+            if partitioned:
+                if sys.version_info < (3, 14):
+                    raise ValueError(
+                        "Partitioned cookies are only supported in Python 3.14 and above."
+                    )  # pragma: no cover
+                cookie[key]["partitioned"] = True  # pragma: no cover
 
-        cookie_val = cookie.output(header="").strip()
+            cookie_val = cookie.output(header="").strip()
         self.raw_headers.append((b"set-cookie", cookie_val.encode("latin-1")))
 
     def delete_cookie(
